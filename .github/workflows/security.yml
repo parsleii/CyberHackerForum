@@ -1,0 +1,122 @@
+# Pipeline bezpieczeństwa (L6): SAST, skan sekretów i DAST.
+# Uruchamia się przy każdym pushu na dev i przy pull requeście do main.
+# Wdrożenie na Cloud Run robi osobno trigger Cloud Build - tylko po merge do main.
+name: Security CI
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    branches: [main]
+  workflow_dispatch: # ręczne uruchomienie z zakładki Actions
+
+# Zasada najmniejszych uprawnień: token workflow może tylko czytać repo
+permissions:
+  contents: read
+
+jobs:
+  # ---------- SAST: analiza statyczna kodu i zależności ----------
+  sast:
+    name: SAST (Bandit + Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      # akcje przypięte do konkretnego commita (SHA), a nie do tagu,
+      # bo tag można podmienić (tak było z trivy-action w 2026 r.)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Bandit - analiza kodu Pythona
+        run: |
+          set -o pipefail # żeby "| tee" nie ukrył kodu błędu Bandita
+          pip install bandit==1.9.4
+          # błąd pipeline'u przy znaleziskach o istotności medium i wyższej
+          bandit -r . -x ./venv,./.venv --severity-level medium | tee bandit-report.txt
+
+      - name: Trivy - podatne biblioteki (CVE) i konfiguracja Dockerfile
+        if: always() # uruchom nawet gdy Bandit coś znalazł
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.70.0
+          scan-type: fs
+          scan-ref: .
+          scanners: vuln,misconfig
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Zapis raportu Bandit
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sast-bandit
+          path: bandit-report.txt
+
+  # ---------- Secrets: wycieki haseł i kluczy w repozytorium ----------
+  secrets:
+    name: Secrets (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # cała historia - sekret usunięty w późniejszym commicie nadal w niej jest
+
+      - name: Instalacja Gitleaks (z weryfikacją sumy kontrolnej)
+        run: |
+          VER=8.30.1
+          BASE=https://github.com/gitleaks/gitleaks/releases/download/v${VER}
+          curl -sSLO ${BASE}/gitleaks_${VER}_linux_x64.tar.gz
+          curl -sSLO ${BASE}/gitleaks_${VER}_checksums.txt
+          sha256sum --check --ignore-missing gitleaks_${VER}_checksums.txt
+          tar -xzf gitleaks_${VER}_linux_x64.tar.gz gitleaks
+
+      - name: Gitleaks - skan historii commitów
+        # --redact: znalezione sekrety nie są wypisywane w logach
+        run: ./gitleaks git . --redact --verbose
+
+  # ---------- DAST: test działającej aplikacji ----------
+  dast:
+    name: DAST (OWASP ZAP baseline)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Budowa obrazu aplikacji
+        run: docker build -t forum:ci .
+
+      - name: Uruchomienie aplikacji w kontenerze
+        env:
+          # sekret z magazynu GitHub Secrets (Settings -> Secrets and variables -> Actions)
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+        run: |
+          # gdy sekret nie jest jeszcze ustawiony - losowy klucz tylko na czas testu
+          SECRET_KEY="${SECRET_KEY:-$(openssl rand -hex 32)}"
+          docker run -d --name forum -p 8080:8080 -e SECRET_KEY="$SECRET_KEY" forum:ci
+          # czekanie aż aplikacja zacznie odpowiadać (max 60 s)
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:8080/ > /dev/null && echo "Aplikacja działa" && exit 0
+            sleep 2
+          done
+          docker logs forum
+          exit 1
+
+      - name: OWASP ZAP - skan baseline
+        run: |
+          mkdir -p zap && chmod 777 zap
+          # -I: ostrzeżenia nie przerywają pipeline'u (DAST tylko raportuje)
+          docker run --rm --network host -v "$PWD/zap:/zap/wrk:rw" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py -t http://localhost:8080 -r zap-report.html -w zap-report.md -I
+
+      - name: Wyniki ZAP w podsumowaniu
+        if: always()
+        run: cat zap/zap-report.md >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Zapis raportu ZAP
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dast-zap
+          path: zap/
