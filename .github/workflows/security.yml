@@ -1,27 +1,62 @@
-# Pipeline bezpieczeństwa (L6): SAST, skan sekretów i DAST.
-# Uruchamia się przy każdym pushu na dev i przy pull requeście do main.
-# Wdrożenie na Cloud Run robi osobno trigger Cloud Build - tylko po merge do main.
-name: Security CI
+# CI: najpierw lint i testy, potem skany bezpieczeństwa z L6 (SAST, sekrety, DAST).
+# Odpala się przy pushu na dev i przy PR do dev albo main.
+# Wdrożenie na Cloud Run robi osobny trigger Cloud Build, po merge do main.
+name: CI
 
 on:
   push:
     branches: [dev]
   pull_request:
-    branches: [main]
+    branches: [dev, main]
   workflow_dispatch: # ręczne uruchomienie z zakładki Actions
 
-# Zasada najmniejszych uprawnień: token workflow może tylko czytać repo
+# token workflow ma tylko odczyt repo
 permissions:
   contents: read
 
 jobs:
+  # ---------- Lint i formatowanie (te same reguły co w pre-commit) ----------
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Ruff - lint i sprawdzenie formatowania
+        run: |
+          pip install ruff==0.16.9
+          ruff check --output-format=github .
+          ruff format --check --diff .
+
+  # ---------- Testy jednostkowe ----------
+  tests:
+    name: Testy jednostkowe (pytest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Instalacja zależności
+        run: pip install -r requirements-dev.txt
+
+      - name: Pytest
+        run: pytest -v
+
   # ---------- SAST: analiza statyczna kodu i zależności ----------
   sast:
     name: SAST (Bandit + Trivy)
+    needs: [lint, tests] # skany ruszają dopiero po lincie i testach
     runs-on: ubuntu-latest
     steps:
-      # akcje przypięte do konkretnego commita (SHA), a nie do tagu,
-      # bo tag można podmienić (tak było z trivy-action w 2026 r.)
+      # akcje przypięte do SHA commita, bo tag da się podmienić
+      # (tak było z trivy-action w 2026 r.)
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -57,11 +92,12 @@ jobs:
   # ---------- Secrets: wycieki haseł i kluczy w repozytorium ----------
   secrets:
     name: Secrets (Gitleaks)
+    needs: [lint, tests]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # cała historia - sekret usunięty w późniejszym commicie nadal w niej jest
+          fetch-depth: 0 # cała historia, bo usunięty sekret dalej siedzi w starych commitach
 
       - name: Instalacja Gitleaks (z weryfikacją sumy kontrolnej)
         run: |
@@ -79,6 +115,7 @@ jobs:
   # ---------- DAST: test działającej aplikacji ----------
   dast:
     name: DAST (OWASP ZAP baseline)
+    needs: [lint, tests]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -91,7 +128,7 @@ jobs:
           # sekret z magazynu GitHub Secrets (Settings -> Secrets and variables -> Actions)
           SECRET_KEY: ${{ secrets.SECRET_KEY }}
         run: |
-          # gdy sekret nie jest jeszcze ustawiony - losowy klucz tylko na czas testu
+          # jak sekretu nie ma, losowy klucz tylko na czas testu
           SECRET_KEY="${SECRET_KEY:-$(openssl rand -hex 32)}"
           docker run -d --name forum -p 8080:8080 -e SECRET_KEY="$SECRET_KEY" forum:ci
           # czekanie aż aplikacja zacznie odpowiadać (max 60 s)
