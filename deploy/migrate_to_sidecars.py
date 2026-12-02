@@ -14,7 +14,10 @@ import json
 import sys
 
 CLAMAV_IMAGE = "docker.io/clamav/clamav:1.5"  # oficjalny obraz ClamAV z bazą sygnatur
-APP_PORT = 8000  # aplikacja słucha tylko na localhost, z zewnątrz widać wyłącznie WAF
+# Aplikacja słucha na 0.0.0.0:8000 (a nie 127.0.0.1), bo sonda startowa Cloud Run łączy się
+# przez adres instancji, nie przez localhost. Z internetu i tak dostępny jest tylko port
+# kontenera wejściowego (WAF), więc port 8000 widać wyłącznie wewnątrz instancji.
+APP_PORT = 8000
 WAF_PORT = 8080
 
 
@@ -42,7 +45,7 @@ def migrate(service, waf_image):
     app.pop("ports", None)  # port publiczny przejmuje WAF
     env = [e for e in app.get("env", []) if e["name"] not in ("GUNICORN_BIND", "CLAMAV_HOST")]
     env += [
-        {"name": "GUNICORN_BIND", "value": f"127.0.0.1:{APP_PORT}"},
+        {"name": "GUNICORN_BIND", "value": f"0.0.0.0:{APP_PORT}"},
         {"name": "CLAMAV_HOST", "value": "127.0.0.1"},
     ]
     app["env"] = env
