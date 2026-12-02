@@ -1,9 +1,13 @@
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import smtplib
 import ssl
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
@@ -41,11 +45,29 @@ app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get("DATABASE_URL", "sqlite:/
 # pool_pre_ping sprawdza połączenie z puli przed użyciem. Baza zamyka bezczynne
 # połączenia i bez tego zdarzały się losowe błędy 500
 app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"pool_pre_ping": True}
+# połączenie z Postgresem tylko szyfrowane (TLS). Bez tego sterownik może przejść
+# na połączenie bez szyfrowania, jeśli serwer na to pozwoli
+if app.config["SQLALCHEMY_DATABASE_URI"].startswith("postgres"):
+    app.config["SQLALCHEMY_ENGINE_OPTIONS"]["connect_args"] = {"sslmode": "require"}
 
 # cookie sesji: bez dostępu z JS, SameSite=Lax, na produkcji tylko po HTTPS
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("COOKIE_SECURE") == "1"
+# prefiks __Host- przeglądarka przyjmuje tylko dla ciasteczka Secure, bez Domain i z Path=/,
+# więc subdomena ani połączenie HTTP nie mogą go podmienić
+if app.config["SESSION_COOKIE_SECURE"]:
+    app.config["SESSION_COOKIE_NAME"] = "__Host-session"
+
+# Sesja wygasa po 30 min bezczynności i najpóźniej po 8 h od zalogowania.
+# Po wygaśnięciu sesja dostaje nowy identyfikator (patrz session_guard)
+SESSION_IDLE_TIMEOUT = timedelta(minutes=30)
+SESSION_MAX_AGE = timedelta(hours=8)
+# ciasteczko ma też datę ważności, więc przeglądarka sama je usunie po bezczynności
+app.config["PERMANENT_SESSION_LIFETIME"] = SESSION_IDLE_TIMEOUT
+
+# ochrona CSRF formularzy (w testach można ją wyłączyć)
+app.config.setdefault("CSRF_ENABLED", True)
 
 # adres aplikacji do linków w mailach, np. https://forum.example.pl
 # Nie bierzemy go z nagłówka Host, bo atakujący mógłby wpisać tam swoją domenę
@@ -109,6 +131,7 @@ def audit(event, level=logging.INFO, user=None, **details):
         event,
         f"user={_clean(user) if user else '-'}",
         f"ip={request.remote_addr if has_request_context() else '-'}",
+        f"sid={sid_tag() if has_request_context() else '-'}",
     ]
     fwd = request.headers.get("X-Forwarded-For") if has_request_context() else None
     if fwd:
@@ -314,6 +337,22 @@ def send_password_changed_mail(user):
 
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,30}$")
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[A-Za-z]{2,}$")
+SEARCH_MAX_CHARS = 30  # tyle, ile najdłuższy login
+# znaki sterujące (poza \n i \t) nie mają sensu w treści, a mogą psuć logi i widoki
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def clean_text(value, max_len):
+    """Tekst z formularza po walidacji albo None, gdy jest za długi
+    lub zawiera znaki sterujące. Puste spacje na brzegach są obcinane."""
+    text = (value or "").replace("\r\n", "\n").strip()
+    if len(text) > max_len or _CONTROL_CHARS.search(text):
+        return None
+    return text
+
+
+def valid_email(email):
+    return len(email) <= 254 and EMAIL_RE.match(email) is not None
 
 
 def password_problems(password, username=""):
@@ -436,6 +475,86 @@ def get_storage():
 # ---------- POMOCNICZE ----------
 
 
+# ---------- SESJA ----------
+
+
+def start_session(**data):
+    """Czysta sesja z nowym, losowym identyfikatorem. Wywoływana przy logowaniu,
+    wylogowaniu i po wygaśnięciu, więc stary identyfikator nigdy nie przechodzi dalej."""
+    session.clear()
+    now = int(time.time())
+    session["sid"] = secrets.token_urlsafe(32)  # 256 bitów losowości
+    session["created"] = now
+    session["seen"] = now
+    session.permanent = True  # ciasteczko z datą ważności (PERMANENT_SESSION_LIFETIME)
+    session.update(data)
+
+
+def sid_tag():
+    """Skrót identyfikatora sesji do logów. Sam identyfikator nie trafia do logów,
+    a po skrócie da się powiązać ze sobą zdarzenia z jednej sesji."""
+    sid = session.get("sid")
+    return hashlib.sha256(sid.encode()).hexdigest()[:12] if sid else "-"
+
+
+@app.before_request
+def session_guard():
+    """Pilnuje czasu życia sesji. Po przekroczeniu limitu bezczynności albo maksymalnego
+    wieku sesja jest kasowana i dostaje nowy identyfikator."""
+    if request.endpoint == "static":
+        return None
+    if "sid" not in session:
+        start_session()  # gość też dostaje identyfikator (potrzebny do tokenu CSRF)
+        return None
+    now = int(time.time())
+    if "user_id" in session:
+        idle = now - session.get("seen", 0)
+        age = now - session.get("created", 0)
+        reason = None
+        if idle > SESSION_IDLE_TIMEOUT.total_seconds():
+            reason = "idle"
+        elif age > SESSION_MAX_AGE.total_seconds():
+            reason = "max_age"
+        if reason:
+            old_sid, user = sid_tag(), session.get("username")
+            start_session()
+            audit(
+                "SESSION_EXPIRED",
+                logging.WARNING,
+                user=user,
+                reason=reason,
+                idle_s=idle,
+                age_s=age,
+                old_sid=old_sid,
+            )
+            flash("Sesja wygasła. Zaloguj się ponownie.")
+            return redirect(url_for("login"))
+    session["seen"] = now
+    return None
+
+
+def csrf_token():
+    """Losowy token CSRF przypisany do sesji, wstawiany do każdego formularza POST."""
+    if "csrf" not in session:
+        session["csrf"] = secrets.token_urlsafe(32)
+    return session["csrf"]
+
+
+@app.before_request
+def csrf_protect():
+    """Każde żądanie POST musi mieć token z formularza zgodny z tokenem w sesji.
+    Obca strona nie zna tokenu, więc nie wyśle formularza w imieniu użytkownika."""
+    if request.method != "POST" or not app.config["CSRF_ENABLED"]:
+        return None
+    sent = request.form.get("csrf_token", "")
+    expected = session.get("csrf", "")
+    # compare_digest porównuje w stałym czasie (bez wycieku przez czas odpowiedzi)
+    if not expected or not hmac.compare_digest(sent, expected):
+        audit("CSRF_REJECTED", logging.WARNING, path=request.path)
+        abort(400)
+    return None
+
+
 def current_user():
     """Zalogowany użytkownik albo None.
     Wylogowuje zbanowanych (także w już otwartych sesjach) i sesje sprzed zmiany hasła."""
@@ -444,21 +563,19 @@ def current_user():
     user = db.session.get(User, session["user_id"])
     if user is not None and session.get("pwd") != user.password_fingerprint():
         audit("SESSION_TERMINATED_PASSWORD_CHANGED", logging.WARNING, user=user.username)
-        session.clear()
+        start_session()
         return None
     if user is None or user.is_banned():
         if user is not None:
             audit("SESSION_TERMINATED_BANNED", logging.WARNING, user=user.username)
-        session.clear()
+        start_session()
         return None
     return user
 
 
 def log_in(user):
-    session.clear()  # nowa sesja po zalogowaniu (ochrona przed session fixation)
-    session["user_id"] = user.id
-    session["username"] = user.username
-    session["pwd"] = user.password_fingerprint()
+    # nowa sesja z nowym identyfikatorem po zalogowaniu (ochrona przed session fixation)
+    start_session(user_id=user.id, username=user.username, pwd=user.password_fingerprint())
 
 
 def login_required(view):
@@ -517,16 +634,44 @@ def inject_user():
     """Udostępnia zalogowanego użytkownika i limity we wszystkich szablonach."""
     return {
         "me": current_user(),
+        "csrf_token": csrf_token,
         "POST_MAX_CHARS": POST_MAX_CHARS,
         "COMMENT_MAX_CHARS": COMMENT_MAX_CHARS,
         "PASSWORD_MIN_LEN": PASSWORD_MIN_LEN,
     }
 
 
+# CSP: strona może ładować skrypty, style i obrazki tylko z własnej domeny,
+# nie da się jej osadzić w ramce (clickjacking), a formularze wysyłają dane tylko do nas
+CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; "
+    "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+)
+SECURITY_HEADERS = {
+    "Content-Security-Policy": CSP,
+    "X-Content-Type-Options": "nosniff",  # przeglądarka nie zgaduje typu pliku
+    "X-Frame-Options": "DENY",  # zakaz osadzania w ramce (starsze przeglądarki)
+    "Referrer-Policy": "no-referrer",  # tokeny z linków (reset hasła) nie wyciekną w Referer
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+    "Cross-Origin-Opener-Policy": "same-origin",
+    "Cross-Origin-Resource-Policy": "same-origin",
+    "Cross-Origin-Embedder-Policy": "require-corp",
+}
+
+
 @app.after_request
 def security_headers(response):
-    # nosniff: przeglądarka bierze typ z Content-Type i nie zgaduje go sama
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    # setdefault: widok może ustawić własną wartość (np. ostrzejszy CSP dla plików)
+    for name, value in SECURITY_HEADERS.items():
+        response.headers.setdefault(name, value)
+    if app.config["SESSION_COOKIE_SECURE"]:
+        # HSTS: przeglądarka przez rok łączy się z nami tylko po HTTPS
+        response.headers.setdefault(
+            "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+        )
+    if response.mimetype == "text/html":
+        # strony z danymi użytkownika nie mogą zostać w cache przeglądarki ani proxy
+        response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -556,7 +701,7 @@ def register():
         errors = []
         if not USERNAME_RE.match(username):
             errors.append("Login: 3-30 znaków, tylko litery, cyfry oraz _ . -")
-        if not EMAIL_RE.match(email) or len(email) > 254:
+        if not valid_email(email):
             errors.append("Podaj poprawny adres e-mail.")
         if password != password2:
             errors.append("Hasła nie są takie same.")
@@ -596,7 +741,13 @@ def login():
     if request.method == "POST":
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
-        user = User.query.filter_by(username=username).first()
+        # login niezgodny z formatem albo za długie hasło: nie pytamy bazy,
+        # traktujemy jak nieistniejące konto (ten sam komunikat i czas odpowiedzi)
+        if USERNAME_RE.match(username) and len(password) <= PASSWORD_MAX_LEN:
+            user = User.query.filter_by(username=username).first()
+        else:
+            user = None
+            username = username[:30]
 
         if user and user.is_locked():
             audit("LOGIN_LOCKED", logging.WARNING, user=user.username)
@@ -657,7 +808,7 @@ def login():
 def logout():
     if "user_id" in session:
         audit("LOGOUT")
-    session.clear()
+    start_session()  # nowy identyfikator, stara sesja jest bezużyteczna
     return redirect(url_for("login"))
 
 
@@ -688,7 +839,7 @@ def verify_email(token):
 def resend_verification():
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
-        user = User.query.filter_by(email=email).first()
+        user = User.query.filter_by(email=email).first() if valid_email(email) else None
         if user and not user.email_verified:
             send_verification_mail(user)
         # zawsze ten sam komunikat, żeby nie dało się sprawdzić, czy mail jest w bazie
@@ -703,7 +854,11 @@ def resend_verification():
 def forgot_password():
     if request.method == "POST":
         email = request.form.get("email", "").strip().lower()
-        user = User.query.filter_by(email=email, email_verified=True).first()
+        user = (
+            User.query.filter_by(email=email, email_verified=True).first()
+            if valid_email(email)
+            else None
+        )
         if user:
             token = make_token(
                 {"uid": user.id, "pwd": user.password_fingerprint()}, "reset-password"
@@ -756,7 +911,7 @@ def reset_password(token):
             db.session.commit()
             audit("PASSWORD_RESET_OK", user=user.username)
             send_password_changed_mail(user)
-            session.clear()
+            start_session()
             flash("Hasło zmienione. Zaloguj się nowym hasłem.")
             return redirect(url_for("login"))
 
@@ -774,7 +929,7 @@ def account():
 def set_email():
     user = current_user()
     email = request.form.get("email", "").strip().lower()
-    if not EMAIL_RE.match(email) or len(email) > 254:
+    if not valid_email(email):
         flash("Podaj poprawny adres e-mail.")
     elif User.query.filter(User.email == email, User.id != user.id).first():
         flash("Ten adres e-mail jest już używany.")
@@ -835,14 +990,15 @@ def forum():
 @app.route("/post", methods=["POST"])
 @login_required
 def add_post():
-    content = request.form.get("content", "").strip()
+    content = clean_text(request.form.get("content"), POST_MAX_CHARS)
     upload = request.files.get("file")
     has_file = upload is not None and upload.filename != ""
 
-    if not content and not has_file:
+    if content is None:
+        audit("INPUT_REJECTED", logging.WARNING, field="post_content")
+        flash(f"Post może mieć najwyżej {POST_MAX_CHARS} znaków i bez znaków sterujących.")
         return redirect(url_for("forum"))
-    if len(content) > POST_MAX_CHARS:
-        flash(f"Post może mieć najwyżej {POST_MAX_CHARS} znaków.")
+    if not content and not has_file:
         return redirect(url_for("forum"))
 
     attachment = None
@@ -914,9 +1070,10 @@ def get_file(attachment_id):
 @login_required
 def add_comment(post_id):
     post = db.get_or_404(Post, post_id)
-    content = request.form.get("content", "").strip()
-    if len(content) > COMMENT_MAX_CHARS:
-        flash(f"Komentarz może mieć najwyżej {COMMENT_MAX_CHARS} znaków.")
+    content = clean_text(request.form.get("content"), COMMENT_MAX_CHARS)
+    if content is None:
+        audit("INPUT_REJECTED", logging.WARNING, field="comment_content", post_id=post.id)
+        flash(f"Komentarz może mieć najwyżej {COMMENT_MAX_CHARS} znaków i bez znaków sterujących.")
     elif content:
         comment = Comment(content=content, user_id=session["user_id"], post_id=post.id)
         db.session.add(comment)
@@ -928,7 +1085,10 @@ def add_comment(post_id):
 @app.route("/users")
 @login_required
 def users():
-    q = request.args.get("q", "").strip()
+    q = clean_text(request.args.get("q"), SEARCH_MAX_CHARS)
+    if q is None:
+        flash(f"Fraza wyszukiwania może mieć najwyżej {SEARCH_MAX_CHARS} znaków.")
+        q = ""
     query = User.query
     if not current_user().is_admin:
         # zwykły użytkownik nie widzi kont administratorów na liście ani w wyszukiwarce

@@ -250,3 +250,7 @@ border-bottom: none;
 tr:nth-child(even) {
 background-color: #12161f;
 }
+
+/* przeniesione z atrybutów style= w szablonach (CSP blokuje style inline) */
+.attachment-img { max-width: 100%; max-height: 400px; margin-top: 6px; }
+.search-input { width: 70%; }
