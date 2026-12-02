@@ -46,3 +46,6 @@ steps:
 
 options:
   logging: CLOUD_LOGGING_ONLY
+  # trigger ma jeszcze zmienne ze starej, automatycznej konfiguracji (_AR_HOSTNAME itd.),
+  # których ten plik nie używa; bez tej opcji Cloud Build odrzuciłby build
+  substitutionOption: ALLOW_LOOSE

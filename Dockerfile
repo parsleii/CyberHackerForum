@@ -11,6 +11,6 @@ USER appuser
 
 ENV PORT=8080
 
-# GUNICORN_BIND: w Cloud Run aplikacja słucha tylko na 127.0.0.1:8000, a z internetu
-# dostępny jest wyłącznie kontener WAF. Bez tej zmiennej (CI, lokalnie) słucha na :$PORT
+# GUNICORN_BIND: w Cloud Run aplikacja słucha na porcie 8000 wewnątrz instancji, a z internetu
+# dostępny jest wyłącznie kontener WAF (8080). Bez tej zmiennej (CI, lokalnie) słucha na :$PORT
 CMD exec gunicorn --bind "${GUNICORN_BIND:-:$PORT}" --workers 1 --threads 8 --timeout 0 app:app
