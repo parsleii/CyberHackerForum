@@ -157,3 +157,114 @@ jobs:
         with:
           name: dast-zap
           path: zap/
+
+  # ---------- WAF: czy ModSecurity + OWASP CRS blokuje ataki (L7) ----------
+  waf:
+    name: WAF (ModSecurity + OWASP CRS)
+    needs: [lint, tests]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Budowa obrazów aplikacji i WAF
+        run: |
+          docker build -t forum:ci .
+          docker build -t waf:ci waf
+
+      - name: Uruchomienie aplikacji za WAF
+        run: |
+          docker network create forum-net
+          docker run -d --name app --network forum-net \
+            -e SECRET_KEY="$(openssl rand -hex 32)" -e GUNICORN_BIND=0.0.0.0:8000 forum:ci
+          docker run -d --name waf --network forum-net -p 8080:8080 \
+            -e BACKEND=http://app:8000 waf:ci
+          for i in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8080/login || true)
+            [ "$code" = "200" ] && echo "WAF i aplikacja działają" && exit 0
+            sleep 2
+          done
+          docker logs waf 2>&1 | tail -40
+          docker logs app 2>&1 | tail -40
+          exit 1
+
+      - name: Ataki muszą dostać 403 od WAF
+        run: |
+          FAIL=0
+          check() {  # check <oczekiwany kod> <opis> <argumenty curl...>
+            expected=$1; desc=$2; shift 2
+            code=$(curl -s -o /dev/null -w "%{http_code}" "$@")
+            if [ "$code" = "$expected" ]; then
+              echo "OK    $code  $desc"
+            else
+              echo "BŁĄD  $code (oczekiwano $expected)  $desc"; FAIL=1
+            fi
+          }
+          URL=http://localhost:8080
+          check 200 "zwykłe wejście na stronę logowania" "$URL/login"
+          check 403 "SQL injection w parametrze" "$URL/users?q=1%27%20OR%20%271%27%3D%271"
+          check 403 "XSS w parametrze" "$URL/users?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E"
+          check 403 "path traversal" "$URL/login?next=..%2F..%2F..%2Fetc%2Fpasswd"
+          check 403 "dostęp do pliku systemowego w formularzu" \
+            --data-urlencode "username=x;cat /etc/passwd" --data "password=x" "$URL/login"
+          # informacyjnie (nie przerywa testu): wykrywanie skanerów po User-Agent
+          code=$(curl -s -o /dev/null -w "%{http_code}" -A "sqlmap/1.8" "$URL/login")
+          echo "INFO  $code  skaner podatności (User-Agent sqlmap)"
+          exit $FAIL
+
+      - name: Limit żądań na logowanie (429)
+        run: |
+          codes=$(for i in $(seq 1 15); do
+            curl -s -o /dev/null -w "%{http_code}\n" -X POST -d "username=a&password=b" \
+              http://localhost:8080/login
+          done | sort | uniq -c)
+          echo "$codes"
+          echo "$codes" | grep -q " 429" || { echo "Brak odpowiedzi 429 - limit nie działa"; exit 1; }
+
+      - name: Log WAF - zablokowane żądania
+        if: always()
+        run: docker logs waf 2>&1 | grep -E '"http_code":(403|429)|limiting requests' | tail -20 || true
+
+  # ---------- Antywirus: prawdziwy ClamAV i plik testowy EICAR (L7) ----------
+  antivirus:
+    name: Antywirus (ClamAV + EICAR)
+    needs: [lint, tests]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Uruchomienie ClamAV
+        run: |
+          # bez freshclam: baza sygnatur jest już w obrazie, nie obciążamy serwerów ClamAV
+          docker run -d --name clamav -p 3310:3310 -e CLAMAV_NO_FRESHCLAMD=true clamav/clamav:1.5
+          for i in $(seq 1 60); do
+            docker exec clamav clamdcheck.sh > /dev/null 2>&1 && echo "clamd gotowy" && exit 0
+            sleep 5
+          done
+          docker logs clamav 2>&1 | tail -30
+          exit 1
+
+      - name: Skan pliku czystego i pliku EICAR przez aplikację
+        env:
+          CLAMAV_HOST: 127.0.0.1
+          DATABASE_URL: "sqlite:///:memory:"
+          AUDIT_LOG_FILE: /tmp/audit.log
+        run: |
+          pip install -q -r requirements.txt
+          python - <<'PY'
+          import app
+
+          # EICAR: standardowy, nieszkodliwy plik testowy, który każdy antywirus wykrywa.
+          # Sklejany z dwóch części, żeby pełny ciąg nie leżał w repozytorium.
+          eicar = ("X5O!P%@AP[4\\PZX54(P^)7CC)7}$" + "EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*").encode()
+          clean = "zwykły plik tekstowy".encode()
+
+          assert app.scan_for_malware(clean) is None
+          print("OK  czysty plik przepuszczony")
+          found = app.scan_for_malware(eicar)
+          assert found and "Eicar" in found, found
+          print(f"OK  EICAR wykryty: {found}")
+          PY
