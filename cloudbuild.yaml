@@ -40,6 +40,7 @@ steps:
       - --quiet
       - --container=waf
       - --image=${_IMAGES}/waf:$COMMIT_SHA
+      - --port=8080
       - --container=${_APP_CONTAINER}
       - --image=${_IMAGES}/cyberhackerforum:$COMMIT_SHA
     waitFor: ["push-app", "push-waf"]
