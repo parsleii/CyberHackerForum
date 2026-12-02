@@ -2,6 +2,7 @@
 {% block content %}
 <h2>Rejestracja</h2>
 <form method="post">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <label>Login</label>
   <input name="username" value="{{ username }}" required minlength="3" maxlength="30" pattern="[A-Za-z0-9_.\-]{3,30}" title="3-30 znaków: litery, cyfry, _ . -">
   <label>E-mail</label>

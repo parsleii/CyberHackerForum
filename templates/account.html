@@ -9,6 +9,7 @@
   <div class="flash">
     Adres <b>{{ me.email }}</b> czeka na potwierdzenie - kliknij link z maila.
     <form method="post" action="{{ url_for('resend_my_verification') }}" class="inline">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <button type="submit">Wyślij link ponownie</button>
     </form>
   </div>
@@ -16,6 +17,7 @@
   <p>{{ me.email }} (potwierdzony)</p>
 {% endif %}
 <form method="post" action="{{ url_for('set_email') }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <label>{{ "Zmień e-mail" if me.email else "E-mail" }}</label>
   <input name="email" type="email" required maxlength="254" autocomplete="email">
   <button type="submit">Zapisz i wyślij link</button>
@@ -24,6 +26,7 @@
 {% if me.email and me.email_verified %}
 <h3>Zmiana hasła</h3>
 <form method="post" action="{{ url_for('change_password') }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <label>Obecne hasło</label>
   <input name="current_password" type="password" required autocomplete="current-password">
   <label>Nowe hasło</label>

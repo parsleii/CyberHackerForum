@@ -23,6 +23,8 @@ PASSWORD = "TestoweHaslo123"  # gitleaks:allow (hasło tylko do testów)
 @pytest.fixture
 def client():
     forum.app.config["TESTING"] = True
+    # CSRF wyłączone w zwykłych testach; osobny test sprawdza, że działa
+    forum.app.config["CSRF_ENABLED"] = False
     with forum.app.app_context():
         forum.db.drop_all()  # każdy test zaczyna od pustej bazy
         forum.db.create_all()

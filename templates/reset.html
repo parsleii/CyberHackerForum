@@ -2,6 +2,7 @@
 {% block content %}
 <h2>Ustaw nowe hasło</h2>
 <form method="post" action="{{ url_for('reset_password', token=token) }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <label>Nowe hasło</label>
   <input name="password" type="password" required minlength="{{ PASSWORD_MIN_LEN }}" maxlength="128" autocomplete="new-password">
   <label>Powtórz nowe hasło</label>

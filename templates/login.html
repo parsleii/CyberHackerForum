@@ -2,6 +2,7 @@
 {% block content %}
 <h2>Logowanie</h2>
 <form method="post">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <label>Login</label>
   <input name="username" required autocomplete="username">
   <label>Hasło</label>

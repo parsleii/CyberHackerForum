@@ -2,7 +2,7 @@
 {% block content %}
 <h2>Użytkownicy</h2>
 <form method="get" action="{{ url_for('users') }}">
-  <input name="q" value="{{ q }}" placeholder="Szukaj po loginie..." style="width:70%">
+  <input name="q" value="{{ q }}" placeholder="Szukaj po loginie..." class="search-input" maxlength="30">
   <button type="submit">Szukaj</button>
   {% if q %}<a href="{{ url_for('users') }}">wyczyść</a>{% endif %}
 </form>

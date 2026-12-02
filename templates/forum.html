@@ -2,6 +2,7 @@
 {% block content %}
 <h2>Nowy post</h2>
 <form method="post" action="{{ url_for('add_post') }}" enctype="multipart/form-data">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
   <textarea name="content" rows="3" maxlength="{{ POST_MAX_CHARS }}" placeholder="Treść posta (max {{ POST_MAX_CHARS }} znaków)"></textarea>
   <label class="meta">Załącznik (opcjonalnie): PNG, JPG, GIF, WEBP, PDF, TXT - max 5 MB</label>
   <input type="file" name="file" accept=".png,.jpg,.jpeg,.gif,.webp,.pdf,.txt">
@@ -15,13 +16,14 @@
     <div>{{ post.content }}
       {% for a in post.attachments %}
         {% if a.is_image %}
-          <div><img src="{{ url_for('get_file', attachment_id=a.id) }}" alt="{{ a.original_name }}" style="max-width:100%;max-height:400px;margin-top:6px"></div>
+          <div><img src="{{ url_for('get_file', attachment_id=a.id) }}" alt="{{ a.original_name }}" class="attachment-img"></div>
         {% else %}
           <div>📎 <a href="{{ url_for('get_file', attachment_id=a.id) }}">{{ a.original_name }}</a> <span class="meta">({{ (a.size / 1024)|round(1) }} KB)</span></div>
         {% endif %}
       {% endfor %}
       {% if me.is_admin %}
         <form method="post" action="{{ url_for('delete_post', post_id=post.id) }}" class="inline">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
           <button type="submit">Usuń post</button>
         </form>
       {% endif %}
@@ -34,6 +36,7 @@
           {{ c.content }}
           {% if me.is_admin %}
             <form method="post" action="{{ url_for('delete_comment', comment_id=c.id) }}" class="inline">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
               <button type="submit">Usuń</button>
             </form>
           {% endif %}
@@ -41,6 +44,7 @@
       {% endfor %}
 
       <form method="post" action="{{ url_for('add_comment', post_id=post.id) }}">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <input name="content" placeholder="Napisz komentarz... (max {{ COMMENT_MAX_CHARS }} znaków)" required maxlength="{{ COMMENT_MAX_CHARS }}">
         <button type="submit">Komentuj</button>
       </form>
