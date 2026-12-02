@@ -1,0 +1,48 @@
+# Wdrożenie po merge do main (trigger Cloud Build).
+# Buduje dwa obrazy (aplikacja i WAF) i podmienia je w usłudze Cloud Run,
+# która ma trzy kontenery: waf -> aplikacja -> clamav.
+# Pozostała konfiguracja usługi (zmienne, sekrety, zasoby) zostaje bez zmian.
+substitutions:
+  _REGION: europe-west1
+  _SERVICE: cyberhackerforum
+  _APP_CONTAINER: placeholder-1
+  _IMAGES: europe-west1-docker.pkg.dev/cyberhackerforum/cloud-run-source-deploy/cyberhackerforum
+
+steps:
+  - id: build-app
+    name: gcr.io/cloud-builders/docker
+    args: ["build", "--no-cache", "-t", "${_IMAGES}/cyberhackerforum:$COMMIT_SHA", "."]
+
+  - id: build-waf
+    name: gcr.io/cloud-builders/docker
+    args: ["build", "--no-cache", "-t", "${_IMAGES}/waf:$COMMIT_SHA", "waf"]
+    waitFor: ["-"] # równolegle z budową aplikacji
+
+  - id: push-app
+    name: gcr.io/cloud-builders/docker
+    args: ["push", "${_IMAGES}/cyberhackerforum:$COMMIT_SHA"]
+    waitFor: ["build-app"]
+
+  - id: push-waf
+    name: gcr.io/cloud-builders/docker
+    args: ["push", "${_IMAGES}/waf:$COMMIT_SHA"]
+    waitFor: ["build-waf"]
+
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - deploy
+      - ${_SERVICE}
+      - --region=${_REGION}
+      - --labels=managed-by=gcp-cloud-build-deploy-cloud-run,commit-sha=$COMMIT_SHA,gcb-build-id=$BUILD_ID
+      - --quiet
+      - --container=waf
+      - --image=${_IMAGES}/waf:$COMMIT_SHA
+      - --container=${_APP_CONTAINER}
+      - --image=${_IMAGES}/cyberhackerforum:$COMMIT_SHA
+    waitFor: ["push-app", "push-waf"]
+
+options:
+  logging: CLOUD_LOGGING_ONLY

@@ -6,7 +6,9 @@ import os
 import re
 import secrets
 import smtplib
+import socket
 import ssl
+import struct
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -413,6 +415,52 @@ def detect_type(data):
     except UnicodeDecodeError:
         pass
     return None
+
+
+# ---------- ANTYWIRUS (ClamAV) ----------
+# W Cloud Run obok aplikacji działa kontener ClamAV (clamd), dostępny pod 127.0.0.1:3310.
+# Lokalnie i w testach CLAMAV_HOST nie jest ustawiony, więc skanowanie jest pomijane.
+CLAMAV_HOST = os.environ.get("CLAMAV_HOST")
+CLAMAV_PORT = int(os.environ.get("CLAMAV_PORT", "3310"))
+CLAMAV_TIMEOUT = 30  # sekundy
+_CLAMAV_CHUNK = 64 * 1024
+
+
+class ScannerUnavailable(Exception):
+    """Skaner nie odpowiedział albo zwrócił błąd. Plik wtedy odrzucamy (fail closed)."""
+
+
+def scan_for_malware(data):
+    """Skanuje zawartość pliku w ClamAV i zwraca nazwę wykrytego zagrożenia albo None.
+
+    Protokół INSTREAM demona clamd: komenda "zINSTREAM", potem plik w kawałkach
+    (4 bajty długości w kolejności sieciowej + dane), na końcu kawałek o długości 0.
+    Odpowiedź: "stream: OK" albo "stream: <nazwa sygnatury> FOUND".
+    """
+    if not CLAMAV_HOST:
+        return None
+    try:
+        with socket.create_connection((CLAMAV_HOST, CLAMAV_PORT), timeout=CLAMAV_TIMEOUT) as sock:
+            sock.sendall(b"zINSTREAM\0")
+            for start in range(0, len(data), _CLAMAV_CHUNK):
+                chunk = data[start : start + _CLAMAV_CHUNK]
+                sock.sendall(struct.pack("!I", len(chunk)) + chunk)
+            sock.sendall(struct.pack("!I", 0))  # koniec pliku
+            reply = b""
+            while not reply.endswith(b"\0"):
+                part = sock.recv(4096)
+                if not part:
+                    break
+                reply += part
+    except OSError as exc:  # brak połączenia, timeout itp.
+        raise ScannerUnavailable(type(exc).__name__) from exc
+
+    answer = reply.rstrip(b"\0").decode("utf-8", errors="replace").strip()
+    if answer.endswith(" OK"):
+        return None
+    if answer.endswith(" FOUND"):
+        return answer.removeprefix("stream:").removesuffix("FOUND").strip()
+    raise ScannerUnavailable(answer[:100] or "empty_reply")
 
 
 class LocalStorage:
@@ -1018,6 +1066,24 @@ def add_post():
             audit("UPLOAD_REJECTED", logging.WARNING, reason=reason, filename=upload.filename[:100])
             flash(msg)
             return redirect(url_for("forum"))
+        # skan antywirusowy dopiero po tanich sprawdzeniach (rozmiar, typ)
+        try:
+            malware = scan_for_malware(data)
+        except ScannerUnavailable as exc:
+            # fail closed: bez wyniku skanu plik nie trafia do magazynu
+            audit("AV_SCAN_ERROR", logging.ERROR, error=str(exc), filename=upload.filename[:100])
+            flash("Skaner antywirusowy jest chwilowo niedostępny. Spróbuj za minutę.")
+            return redirect(url_for("forum"))
+        if malware:
+            audit(
+                "UPLOAD_REJECTED",
+                logging.WARNING,
+                reason="malware",
+                signature=malware,
+                filename=upload.filename[:100],
+            )
+            flash("Plik odrzucony: skaner antywirusowy wykrył złośliwą zawartość.")
+            return redirect(url_for("forum"))
         # losowa nazwa pliku: nie do zgadnięcia i bez ../ w ścieżce
         stored_name = f"{uuid.uuid4().hex}.{ext}"
         original = secure_filename(upload.filename)[:200] or f"plik.{ext}"
@@ -1042,6 +1108,7 @@ def add_post():
             attachment_id=attachment.id,
             type=attachment.mime_type,
             size=attachment.size,
+            av="clean" if CLAMAV_HOST else "skipped",
         )
     return redirect(url_for("forum"))
 

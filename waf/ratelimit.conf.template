@@ -1,0 +1,27 @@
+# Ochrona przed zalewaniem żądaniami (anty-DDoS w warstwie aplikacji).
+# Plik trafia do bloku http konfiguracji nginx, więc działa dla każdego żądania.
+
+# Adres klienta: ostatni wpis w X-Forwarded-For (dopisuje go Cloud Run).
+# Ustawione już tutaj, żeby limity niżej liczyły się per prawdziwy adres klienta.
+set_real_ip_from 0.0.0.0/0;
+set_real_ip_from ::/0;
+real_ip_header X-Forwarded-For;
+real_ip_recursive off;
+
+# Ogólny limit: 10 żądań/s z jednego IP, chwilowo do 40 ponad limit (np. ładowanie strony)
+limit_req_zone $binary_remote_addr zone=per_ip:10m rate=10r/s;
+limit_req zone=per_ip burst=40 nodelay;
+
+# Ostrzejszy limit tylko dla wysyłania formularza logowania: 10 prób/min z jednego IP.
+# Uzupełnia blokadę konta w aplikacji (5 prób na konto) o ochronę przed zgadywaniem
+# haseł do wielu kont naraz. Pusty klucz (inne żądania) nie jest limitowany.
+map "$request_method:$uri" $login_limit_key {
+    "POST:/login" $binary_remote_addr;
+    default "";
+}
+limit_req_zone $login_limit_key zone=login:10m rate=10r/m;
+limit_req zone=login burst=5 nodelay;
+
+# 429 Too Many Requests zamiast domyślnego 503
+limit_req_status 429;
+limit_req_log_level warn;

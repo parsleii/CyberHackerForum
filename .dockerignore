@@ -6,3 +6,7 @@ instance/
 uploads/
 logs/
 *.db
+waf/
+deploy/
+tests/
+cloudbuild.yaml
