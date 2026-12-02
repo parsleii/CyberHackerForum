@@ -17,7 +17,7 @@ for name in ("GCS_BUCKET", "SMTP_HOST", "ADMIN_USERNAME", "APP_BASE_URL"):
 
 import app as forum  # noqa: E402
 
-PASSWORD = "TestoweHaslo123"
+PASSWORD = "TestoweHaslo123"  # gitleaks:allow (hasło tylko do testów)
 
 
 @pytest.fixture
