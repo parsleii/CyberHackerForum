@@ -14,59 +14,55 @@ from logging.handlers import RotatingFileHandler
 import click
 from flask import (
     Flask,
+    abort,
+    flash,
+    has_request_context,
+    redirect,
     render_template,
     request,
-    redirect,
-    url_for,
-    session,
-    flash,
-    abort,
-    has_request_context,
     send_file,
+    session,
+    url_for,
 )
 from flask_sqlalchemy import SQLAlchemy
-from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
-from werkzeug.security import generate_password_hash, check_password_hash
+from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
+from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
-
 
 app = Flask(__name__)
 
-# ---------- KONFIGURACJA (wszystko przez zmienne środowiskowe) ----------
+# ---------- KONFIGURACJA ----------
 
-# Klucz do podpisywania cookie sesji i tokenów w mailach. W chmurze: Secret Manager.
+# klucz do podpisywania sesji i tokenów z maili, na Cloud Run idzie z Secret Managera
 app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", "dev-tylko-lokalnie")
 
-# Baza danych. Lokalnie: plik SQLite. W chmurze: Cloud SQL (PostgreSQL) po prywatnym IP.
-app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get(
-    "DATABASE_URL", "sqlite:///forum.db"
-)
-# pool_pre_ping: przed użyciem połączenia z puli sprawdza, czy baza nadal je trzyma
-# (Cloud SQL zamyka bezczynne połączenia - bez tego zdarzają się losowe błędy 500)
+# lokalnie SQLite, na produkcji Postgres na Supabase (DATABASE_URL)
+app.config["SQLALCHEMY_DATABASE_URI"] = os.environ.get("DATABASE_URL", "sqlite:///forum.db")
+# pool_pre_ping sprawdza połączenie z puli przed użyciem. Baza zamyka bezczynne
+# połączenia i bez tego zdarzały się losowe błędy 500
 app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {"pool_pre_ping": True}
 
-# Ciasteczko sesji: niedostępne dla JavaScriptu, nie wysyłane z obcych stron,
-# a w chmurze (HTTPS) tylko po szyfrowanym połączeniu
+# cookie sesji: bez dostępu z JS, SameSite=Lax, na produkcji tylko po HTTPS
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["SESSION_COOKIE_SECURE"] = os.environ.get("COOKIE_SECURE") == "1"
 
-# Publiczny adres aplikacji używany w linkach w mailach, np. https://forum.example.pl
-# Celowo NIE bierzemy adresu z nagłówka Host żądania - atakujący mógłby podać własny
-# i dostać link resetu hasła do swojej domeny (Host header injection).
+# adres aplikacji do linków w mailach, np. https://forum.example.pl
+# Nie bierzemy go z nagłówka Host, bo atakujący mógłby wpisać tam swoją domenę
+# i link resetu hasła prowadziłby do niego (Host header injection).
 APP_BASE_URL = os.environ.get("APP_BASE_URL", "").rstrip("/")
 
 # Limity treści
 POST_MAX_CHARS = 2000
 COMMENT_MAX_CHARS = 500
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB na plik
-# Flask odrzuci całe żądanie większe niż to (błąd 413) zanim w ogóle je przeczytamy
+# większe żądania Flask od razu odrzuca kodem 413
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_BYTES + 512 * 1024
 
 # Hasła
 PASSWORD_MIN_LEN = 10
 PASSWORD_MAX_LEN = 128
-MAX_FAILED_LOGINS = 5  # po tylu nieudanych próbach konto blokuje się czasowo
+MAX_FAILED_LOGINS = 5  # potem blokada na LOCKOUT_TIME
 LOCKOUT_TIME = timedelta(minutes=15)
 
 # Ważność linków z maili
@@ -85,7 +81,7 @@ audit_logger.propagate = False
 if not audit_logger.handlers:
     _fmt = logging.Formatter("%(asctime)s | %(levelname)s | %(message)s")
     _fmt.converter = __import__("time").gmtime  # czas w UTC
-    # plik rotowany: max 1 MB, 5 starych kopii (audit.log.1 ... audit.log.5)
+    # rotacja co 1 MB, zostaje 5 starych plików (audit.log.1 ... audit.log.5)
     _file = RotatingFileHandler(AUDIT_LOG_FILE, maxBytes=1_000_000, backupCount=5, encoding="utf-8")
     _file.setFormatter(_fmt)
     _console = logging.StreamHandler()
@@ -95,8 +91,8 @@ if not audit_logger.handlers:
 
 
 def _clean(value):
-    """Zabezpieczenie przed wstrzykiwaniem do logów (log injection):
-    bierze w cudzysłów wartości ze spacjami/znakami specjalnymi i escapuje nowe linie, żeby użytkownik nie mógł podrobić osobnego wpisu w logu,"""
+    """Ochrona przed log injection. Wartości ze spacjami i znakami specjalnymi
+    idą w cudzysłowie, a nowe linie są escapowane, więc nie da się dopisać fałszywego wpisu."""
     text = str(value)
     if any(ch in text for ch in ' =|"\r\n\t'):
         # json.dumps dodaje cudzysłowy i zamienia znaki nowej linii na \n
@@ -145,13 +141,11 @@ class User(db.Model):
     password_hash = db.Column(db.String(255), nullable=False)
     is_admin = db.Column(db.Boolean, default=False, nullable=False)  # rola moderatora
     banned_until = db.Column(db.DateTime, nullable=True)  # ban czasowy (do kiedy, UTC)
-    banned_permanent = db.Column(
-        db.Boolean, default=False, nullable=False
-    )  # ban na stałe
-    # e-mail zapisywany małymi literami; unikalność pilnuje indeks w bazie
+    banned_permanent = db.Column(db.Boolean, default=False, nullable=False)  # ban na stałe
+    # e-mail małymi literami, unikalny (indeks tworzy upgrade_db)
     email = db.Column(db.String(254), nullable=True)
     email_verified = db.Column(db.Boolean, default=False, nullable=False)
-    # ochrona przed zgadywaniem hasła
+    # do blokady po nieudanych logowaniach
     failed_logins = db.Column(db.Integer, default=0, nullable=False)
     locked_until = db.Column(db.DateTime, nullable=True)
 
@@ -165,14 +159,16 @@ class User(db.Model):
     def ban_message(self):
         if self.banned_permanent:
             return "Twoje konto zostało zablokowane na stałe."
-        return f"Twoje konto jest zablokowane do {self.banned_until.strftime('%Y-%m-%d %H:%M')} UTC."
+        return (
+            f"Twoje konto jest zablokowane do {self.banned_until.strftime('%Y-%m-%d %H:%M')} UTC."
+        )
 
     def is_locked(self):
         return self.locked_until is not None and self.locked_until > utcnow()
 
     def password_fingerprint(self):
-        """Fragment hasha hasła. Trafia do sesji i do tokenu resetu - po zmianie hasła
-        przestaje się zgadzać, więc stare sesje i użyty link resetu stają się nieważne."""
+        """Końcówka hasha hasła, zapisywana w sesji i w tokenie resetu. Po zmianie hasła
+        już się nie zgadza, więc stare sesje i zużyty link resetu przestają działać."""
         return self.password_hash[-16:]
 
 
@@ -189,9 +185,7 @@ class Post(db.Model):
         order_by="Comment.created_at",
         cascade="all, delete-orphan",
     )
-    attachments = db.relationship(
-        "Attachment", backref="post", cascade="all, delete-orphan"
-    )
+    attachments = db.relationship("Attachment", backref="post", cascade="all, delete-orphan")
 
 
 class Comment(db.Model):
@@ -204,8 +198,8 @@ class Comment(db.Model):
 
 
 class Attachment(db.Model):
-    """Plik dołączony do posta. Sam plik leży w magazynie (folder lokalny albo
-    prywatny bucket Cloud Storage), w bazie są tylko jego metadane."""
+    """Załącznik posta. Plik jest w magazynie (folder albo bucket GCS), w bazie tylko metadane."""
+
     id = db.Column(db.Integer, primary_key=True)
     post_id = db.Column(db.Integer, db.ForeignKey("post.id"), nullable=False)
     stored_name = db.Column(db.String(64), unique=True, nullable=False)  # losowa nazwa
@@ -232,11 +226,14 @@ if not mail_logger.handlers:
 def send_mail(to, subject, body):
     host = os.environ.get("SMTP_HOST")
     if not host:
-        # Tryb DEV: brak serwera pocztowego - treść maila (z linkiem) idzie tylko na konsolę,
-        # NIE do pliku audytu, bo link zawiera token, który działa jak hasło jednorazowe.
+        # DEV bez SMTP: mail tylko na konsolę. Do pliku audytu go nie zapisujemy,
+        # bo link zawiera token, który działa jak jednorazowe hasło.
         mail_logger.info(
-            "\n===== MAIL (DEV, nie wysłano) =====\nDo: %s\nTemat: %s\n\n%s\n===================================",
-            to, subject, body,
+            "\n===== MAIL (DEV, nie wysłano) =====\nDo: %s\nTemat: %s\n\n%s\n"
+            "===================================",
+            to,
+            subject,
+            body,
         )
         return True
 
@@ -272,8 +269,8 @@ def external_url(endpoint, **values):
     return request.host_url.rstrip("/") + path  # tylko DEV, gdy APP_BASE_URL nie ustawiono
 
 
-# Tokeny w linkach: podpisane SECRET_KEY i z datą utworzenia (itsdangerous).
-# Nie trzymamy ich w bazie - podpis gwarantuje, że nikt ich nie podrobi ani nie zmieni.
+# Tokeny do linków z maili (itsdangerous): podpisane SECRET_KEY, z datą utworzenia.
+# Nie zapisujemy ich w bazie, bez klucza i tak nie da się ich podrobić ani zmienić.
 _serializer = URLSafeTimedSerializer(app.config["SECRET_KEY"])
 
 
@@ -318,6 +315,7 @@ def send_password_changed_mail(user):
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,30}$")
 EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[A-Za-z]{2,}$")
 
+
 def password_problems(password, username=""):
     """Zwraca listę problemów z hasłem (pusta lista = hasło OK)."""
     problems = []
@@ -333,21 +331,20 @@ def password_problems(password, username=""):
 
 
 def hash_password(password):
-    # scrypt: celowo wolna i pamięciożerna funkcja z losową solą - utrudnia łamanie
-    # wykradzionych hashy na kartach graficznych
+    # scrypt jest wolny i zużywa dużo pamięci, więc łamanie hashy na GPU idzie wolno
     return generate_password_hash(password, method="scrypt")
 
 
-# Hash "na niby" - używany, gdy login nie istnieje, żeby odpowiedź trwała tyle samo
-# co przy złym haśle (inaczej po czasie odpowiedzi dałoby się sprawdzić, czy login istnieje)
+# Hash do sprawdzania, gdy loginu nie ma w bazie. Odpowiedź trwa wtedy tyle samo co przy
+# złym haśle, więc po czasie odpowiedzi nie widać, czy konto istnieje.
 _DUMMY_HASH = hash_password("dummy-password-for-timing")
 
 
 # ---------- PLIKI (załączniki) ----------
 
-# Typ rozpoznajemy po ZAWARTOŚCI pliku (magic bytes), a nie po rozszerzeniu
-# podanym przez użytkownika - plik "obrazek.png" może być w środku skryptem.
-# SVG celowo nie jest dozwolony: to XML, który może zawierać JavaScript (XSS).
+# Typ pliku sprawdzamy po pierwszych bajtach (magic bytes). Rozszerzenie wpisuje
+# użytkownik, więc "obrazek.png" może być w środku czymkolwiek.
+# SVG nie ma na liście, bo to XML i może zawierać JavaScript (XSS).
 ALLOWED_TYPES = {
     "png": "image/png",
     "jpg": "image/jpeg",
@@ -380,8 +377,8 @@ def detect_type(data):
 
 
 class LocalStorage:
-    """DEV: pliki w lokalnym folderze (poza katalogiem static, więc nie ma do nich
-    bezpośredniego adresu - dostęp tylko przez widok sprawdzający logowanie)."""
+    """DEV: pliki w lokalnym folderze. Folder jest poza static, więc pliki można
+    pobrać tylko przez /files, który sprawdza logowanie."""
 
     def __init__(self, folder):
         self.folder = folder
@@ -403,8 +400,8 @@ class LocalStorage:
 
 
 class GCSStorage:
-    """Chmura: prywatny bucket Cloud Storage. Bucket nie ma publicznego dostępu -
-    aplikacja czyta pliki swoim kontem serwisowym i oddaje je zalogowanym użytkownikom."""
+    """Produkcja: prywatny bucket GCS. Aplikacja czyta pliki swoim kontem serwisowym
+    i oddaje je zalogowanym użytkownikom."""
 
     def __init__(self, bucket_name):
         from google.cloud import storage  # import tylko gdy używamy GCS
@@ -430,8 +427,8 @@ def get_storage():
     global _storage
     if _storage is None:
         bucket = os.environ.get("GCS_BUCKET")
-        _storage = GCSStorage(bucket) if bucket else LocalStorage(
-            os.environ.get("UPLOAD_DIR", "uploads")
+        _storage = (
+            GCSStorage(bucket) if bucket else LocalStorage(os.environ.get("UPLOAD_DIR", "uploads"))
         )
     return _storage
 
@@ -440,9 +437,8 @@ def get_storage():
 
 
 def current_user():
-    """Zwraca zalogowanego użytkownika z bazy (albo None).
-    Zbanowany użytkownik jest od razu wylogowywany, ban działa także na otwarte sesje.
-    Po zmianie hasła wszystkie inne sesje tego konta też przestają działać."""
+    """Zalogowany użytkownik albo None.
+    Wylogowuje zbanowanych (także w już otwartych sesjach) i sesje sprzed zmiany hasła."""
     if "user_id" not in session:
         return None
     user = db.session.get(User, session["user_id"])
@@ -494,14 +490,20 @@ def admin_required(view):
 
 
 # Widoki dostępne dla zalogowanego, który nie ma jeszcze potwierdzonego maila
-EMAIL_EXEMPT_ENDPOINTS = {"account", "set_email", "resend_my_verification",
-                          "verify_email", "logout", "static"}
+EMAIL_EXEMPT_ENDPOINTS = {
+    "account",
+    "set_email",
+    "resend_my_verification",
+    "verify_email",
+    "logout",
+    "static",
+}
 
 
 @app.before_request
 def require_verified_email():
-    """Konta bez potwierdzonego maila (np. założone przed tą wersją aplikacji)
-    muszą najpierw podać i potwierdzić e-mail - inaczej nie da się im zresetować hasła."""
+    """Konto bez potwierdzonego maila (np. stare, sprzed weryfikacji) musi najpierw
+    podać i potwierdzić e-mail, bo inaczej nie dałoby się mu zresetować hasła."""
     if request.endpoint in EMAIL_EXEMPT_ENDPOINTS or "user_id" not in session:
         return None
     user = current_user()
@@ -523,7 +525,7 @@ def inject_user():
 
 @app.after_request
 def security_headers(response):
-    # przeglądarka nie zgaduje typu pliku - liczy się tylko Content-Type od serwera
+    # nosniff: przeglądarka bierze typ z Content-Type i nie zgaduje go sama
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     return response
 
@@ -580,7 +582,10 @@ def register():
         db.session.commit()
         audit("REGISTER_OK", user=user.username, user_id=user.id, email=email)
         send_verification_mail(user)
-        flash("Konto utworzone. Wysłaliśmy link aktywacyjny na podany e-mail - kliknij go, żeby się zalogować.")
+        flash(
+            "Konto utworzone. Wysłaliśmy link aktywacyjny na podany e-mail - "
+            "kliknij go, żeby się zalogować."
+        )
         return redirect(url_for("login"))
 
     return render_template("register.html", username="", email="")
@@ -596,7 +601,10 @@ def login():
         if user and user.is_locked():
             audit("LOGIN_LOCKED", logging.WARNING, user=user.username)
             minutes = int((user.locked_until - utcnow()).total_seconds() // 60) + 1
-            flash(f"Zbyt wiele nieudanych prób. Spróbuj ponownie za {minutes} min albo zresetuj hasło.")
+            flash(
+                f"Zbyt wiele nieudanych prób. Spróbuj ponownie za {minutes} min "
+                "albo zresetuj hasło."
+            )
             return render_template("login.html")
 
         if user is None:
@@ -610,10 +618,14 @@ def login():
             if user.failed_logins >= MAX_FAILED_LOGINS:
                 user.locked_until = utcnow() + LOCKOUT_TIME
                 user.failed_logins = 0
-                audit("ACCOUNT_LOCKED", logging.WARNING, user=user.username,
-                      minutes=int(LOCKOUT_TIME.total_seconds() // 60))
+                audit(
+                    "ACCOUNT_LOCKED",
+                    logging.WARNING,
+                    user=user.username,
+                    minutes=int(LOCKOUT_TIME.total_seconds() // 60),
+                )
             db.session.commit()
-            # hasła NIGDY nie logujemy - tylko login, którego próbowano użyć
+            # do logu idzie tylko login, hasła nie logujemy
             audit("LOGIN_FAIL", logging.WARNING, user=username, reason="bad_password")
             flash("Błędny login lub hasło.")
             return render_template("login.html")
@@ -628,7 +640,7 @@ def login():
             flash("Najpierw potwierdź adres e-mail linkiem z maila.")
             return render_template("login.html", show_resend=True)
 
-        # udane logowanie: zerujemy licznik, a stary hash (np. pbkdf2) podmieniamy na scrypt
+        # udane logowanie: zerujemy licznik i przepisujemy stary hash (np. pbkdf2) na scrypt
         user.failed_logins = 0
         user.locked_until = None
         if not user.password_hash.startswith("scrypt:"):
@@ -656,10 +668,13 @@ def logout():
 def verify_email(token):
     data = read_token(token, "verify-email", VERIFY_TOKEN_MAX_AGE)
     user = db.session.get(User, data["uid"]) if isinstance(data, dict) else None
-    # token musi dotyczyć AKTUALNEGO maila konta (po zmianie maila stary link nie działa)
+    # token musi być na obecny mail konta, po zmianie maila stary link nie działa
     if user is None or user.email != data["email"]:
-        audit("EMAIL_VERIFY_FAIL", logging.WARNING,
-              reason="expired" if data == "expired" else "bad_token")
+        audit(
+            "EMAIL_VERIFY_FAIL",
+            logging.WARNING,
+            reason="expired" if data == "expired" else "bad_token",
+        )
         flash("Link jest nieprawidłowy albo wygasł. Wyślij nowy.")
         return redirect(url_for("login"))
     user.email_verified = True
@@ -676,11 +691,12 @@ def resend_verification():
         user = User.query.filter_by(email=email).first()
         if user and not user.email_verified:
             send_verification_mail(user)
-        # ta sama odpowiedź niezależnie od tego, czy mail jest w bazie (brak enumeracji kont)
+        # zawsze ten sam komunikat, żeby nie dało się sprawdzić, czy mail jest w bazie
         flash("Jeśli konto z tym adresem czeka na potwierdzenie, wysłaliśmy nowy link.")
         return redirect(url_for("login"))
-    return render_template("email_form.html", title="Wyślij ponownie link aktywacyjny",
-                           button="Wyślij link")
+    return render_template(
+        "email_form.html", title="Wyślij ponownie link aktywacyjny", button="Wyślij link"
+    )
 
 
 @app.route("/forgot-password", methods=["GET", "POST"])
@@ -689,13 +705,17 @@ def forgot_password():
         email = request.form.get("email", "").strip().lower()
         user = User.query.filter_by(email=email, email_verified=True).first()
         if user:
-            token = make_token({"uid": user.id, "pwd": user.password_fingerprint()}, "reset-password")
+            token = make_token(
+                {"uid": user.id, "pwd": user.password_fingerprint()}, "reset-password"
+            )
             send_mail(
                 user.email,
                 "CyberHackerForum - reset hasła",
                 f"Cześć {user.username},\n\nktoś poprosił o reset hasła do Twojego konta. "
-                f"Aby ustawić nowe hasło, wejdź w link:\n{external_url('reset_password', token=token)}\n\n"
-                f"Link jest ważny 1 godzinę i działa tylko raz. Jeśli to nie Ty, zignoruj tę wiadomość - "
+                f"Aby ustawić nowe hasło, wejdź w link:\n"
+                f"{external_url('reset_password', token=token)}\n\n"
+                "Link jest ważny 1 godzinę i działa tylko raz. "
+                "Jeśli to nie Ty, zignoruj tę wiadomość - "
                 f"Twoje hasło się nie zmieni.",
             )
             audit("PASSWORD_RESET_REQUEST", user=user.username)
@@ -703,19 +723,23 @@ def forgot_password():
             audit("PASSWORD_RESET_REQUEST_UNKNOWN", logging.WARNING, email=email)
         flash("Jeśli konto z tym adresem istnieje, wysłaliśmy link do resetu hasła.")
         return redirect(url_for("login"))
-    return render_template("email_form.html", title="Nie pamiętasz hasła?",
-                           button="Wyślij link resetu")
+    return render_template(
+        "email_form.html", title="Nie pamiętasz hasła?", button="Wyślij link resetu"
+    )
 
 
 @app.route("/reset-password/<token>", methods=["GET", "POST"])
 def reset_password(token):
     data = read_token(token, "reset-password", RESET_TOKEN_MAX_AGE)
     user = db.session.get(User, data["uid"]) if isinstance(data, dict) else None
-    # pwd w tokenie musi pasować do obecnego hasła: po użyciu linku hasło się zmienia,
-    # więc ten sam link drugi raz już nie zadziała (token jednorazowy bez zapisu w bazie)
+    # pwd w tokenie musi się zgadzać z obecnym hasłem. Po resecie hasło jest już inne,
+    # więc link działa tylko raz i nie trzeba nic zapisywać w bazie
     if user is None or data["pwd"] != user.password_fingerprint():
-        audit("PASSWORD_RESET_BAD_TOKEN", logging.WARNING,
-              reason="expired" if data == "expired" else "invalid_or_used")
+        audit(
+            "PASSWORD_RESET_BAD_TOKEN",
+            logging.WARNING,
+            reason="expired" if data == "expired" else "invalid_or_used",
+        )
         flash("Link resetu jest nieprawidłowy, wygasł albo został już użyty.")
         return redirect(url_for("forgot_password"))
 
@@ -828,19 +852,26 @@ def add_post():
         if len(data) > MAX_UPLOAD_BYTES:
             reason, msg = "too_large", "Plik jest za duży (limit 5 MB)."
         elif ext is None:
-            reason, msg = "type_not_allowed", "Niedozwolony typ pliku. Dozwolone: PNG, JPG, GIF, WEBP, PDF, TXT."
+            reason, msg = (
+                "type_not_allowed",
+                "Niedozwolony typ pliku. Dozwolone: PNG, JPG, GIF, WEBP, PDF, TXT.",
+            )
         else:
             reason = None
         if reason:
             audit("UPLOAD_REJECTED", logging.WARNING, reason=reason, filename=upload.filename[:100])
             flash(msg)
             return redirect(url_for("forum"))
-        # losowa nazwa w magazynie: nie da się jej zgadnąć ani wstrzyknąć ścieżki (../../)
+        # losowa nazwa pliku: nie do zgadnięcia i bez ../ w ścieżce
         stored_name = f"{uuid.uuid4().hex}.{ext}"
         original = secure_filename(upload.filename)[:200] or f"plik.{ext}"
         get_storage().save(stored_name, data, ALLOWED_TYPES[ext])
-        attachment = Attachment(stored_name=stored_name, original_name=original,
-                                mime_type=ALLOWED_TYPES[ext], size=len(data))
+        attachment = Attachment(
+            stored_name=stored_name,
+            original_name=original,
+            mime_type=ALLOWED_TYPES[ext],
+            size=len(data),
+        )
 
     post = Post(content=content, user_id=session["user_id"])
     if attachment:
@@ -849,15 +880,20 @@ def add_post():
     db.session.commit()
     audit("POST_CREATE", post_id=post.id, length=len(content))
     if attachment:
-        audit("UPLOAD_OK", post_id=post.id, attachment_id=attachment.id,
-              type=attachment.mime_type, size=attachment.size)
+        audit(
+            "UPLOAD_OK",
+            post_id=post.id,
+            attachment_id=attachment.id,
+            type=attachment.mime_type,
+            size=attachment.size,
+        )
     return redirect(url_for("forum"))
 
 
 @app.route("/files/<int:attachment_id>")
 @login_required
 def get_file(attachment_id):
-    """Pliki są prywatne: dostępne tylko dla zalogowanych, przez ten widok."""
+    """Pobranie załącznika, tylko dla zalogowanych."""
     att = db.get_or_404(Attachment, attachment_id)
     data = get_storage().load(att.stored_name)
     response = send_file(
@@ -869,7 +905,7 @@ def get_file(attachment_id):
         max_age=0,
     )
     response.headers["Cache-Control"] = "private, no-store"
-    # nawet gdyby plik zawierał HTML/JS, przeglądarka go nie wykona
+    # sandbox: gdyby w pliku był HTML/JS, przeglądarka go nie uruchomi
     response.headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self'; sandbox"
     return response
 
@@ -898,12 +934,9 @@ def users():
         # zwykły użytkownik nie widzi kont administratorów na liście ani w wyszukiwarce
         query = query.filter(User.is_admin.is_(False))
     if q:
-        # wyszukiwanie fragmentu loginu bez rozróżniania wielkości liter;
-        # zapytanie jest parametryzowane przez SQLAlchemy, a autoescape sprawia,
-        # że znaki % i _ wpisane przez użytkownika są traktowane dosłownie
-        query = query.filter(
-            db.func.lower(User.username).contains(q.lower(), autoescape=True)
-        )
+        # szukanie po fragmencie loginu bez względu na wielkość liter. Zapytanie jest
+        # parametryzowane, a autoescape traktuje wpisane % i _ jak zwykłe znaki
+        query = query.filter(db.func.lower(User.username).contains(q.lower(), autoescape=True))
     return render_template("users.html", users=query.order_by(User.username).all(), q=q)
 
 
@@ -912,11 +945,7 @@ def users():
 def profile(user_id):
     user = db.get_or_404(User, user_id)
     posts = Post.query.filter_by(user_id=user.id).order_by(Post.created_at.desc()).all()
-    comments = (
-        Comment.query.filter_by(user_id=user.id)
-        .order_by(Comment.created_at.desc())
-        .all()
-    )
+    comments = Comment.query.filter_by(user_id=user.id).order_by(Comment.created_at.desc()).all()
     return render_template("profile.html", user=user, posts=posts, comments=comments)
 
 
@@ -945,8 +974,13 @@ def delete_post(post_id):
     db.session.commit()
     for name in files:  # same pliki trzeba usunąć z magazynu osobno
         get_storage().delete(name)
-    audit("POST_DELETE", post_id=post_id, author=author, comments_deleted=n_comments,
-          files_deleted=len(files))
+    audit(
+        "POST_DELETE",
+        post_id=post_id,
+        author=author,
+        comments_deleted=n_comments,
+        files_deleted=len(files),
+    )
     flash("Post usunięty razem z komentarzami.")
     return redirect(url_for("forum"))
 
@@ -972,11 +1006,19 @@ def ban_user(user_id):
         user.banned_permanent = False
         user.banned_until = utcnow() + BAN_DURATIONS[duration]
         flash(
-            f"Użytkownik {user.username} zbanowany do {user.banned_until.strftime('%Y-%m-%d %H:%M')} UTC."
+            f"Użytkownik {user.username} zbanowany do "
+            f"{user.banned_until.strftime('%Y-%m-%d %H:%M')} UTC."
         )
     db.session.commit()
-    audit("BAN", logging.WARNING, target=user.username, duration=duration,
-          until="permanent" if user.banned_permanent else user.banned_until.strftime("%Y-%m-%d %H:%M"))
+    audit(
+        "BAN",
+        logging.WARNING,
+        target=user.username,
+        duration=duration,
+        until="permanent"
+        if user.banned_permanent
+        else user.banned_until.strftime("%Y-%m-%d %H:%M"),
+    )
     return redirect(url_for("profile", user_id=user.id))
 
 
@@ -1024,8 +1066,8 @@ NEW_USER_COLUMNS = {
 
 
 def upgrade_db():
-    """Dopisuje brakujące kolumny do tabeli user, jeśli baza jest ze starszej wersji aplikacji.
-    create_all() tworzy tylko brakujące TABELE, nie dodaje KOLUMN do istniejących."""
+    """Dodaje brakujące kolumny do tabeli user, gdy baza jest ze starszej wersji.
+    create_all() tworzy tylko brakujące tabele, kolumn do istniejących nie dodaje."""
     existing = [c["name"] for c in db.inspect(db.engine).get_columns("user")]
     table = db.engine.dialect.identifier_preparer.quote(
         "user"
@@ -1034,23 +1076,19 @@ def upgrade_db():
         if name not in existing:
             try:
                 with db.engine.begin() as conn:
-                    conn.execute(
-                        db.text(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
-                    )
+                    conn.execute(db.text(f"ALTER TABLE {table} ADD COLUMN {name} {definition}"))
                 print(f"Baza zaktualizowana: dodano kolumnę user.{name}")
             except Exception:
-                # przy kilku instancjach startujących naraz inna mogła dodać kolumnę pierwsza
+                # inna instancja startująca w tym samym czasie mogła już ją dodać
                 pass
-    # unikalny e-mail (wiele NULL-i jest dozwolonych - stare konta bez maila)
+    # unikalny e-mail (NULL może być wiele razy, stare konta nie mają maila)
     with db.engine.begin() as conn:
-        conn.execute(db.text(
-            f"CREATE UNIQUE INDEX IF NOT EXISTS ix_user_email ON {table} (email)"
-        ))
+        conn.execute(db.text(f"CREATE UNIQUE INDEX IF NOT EXISTS ix_user_email ON {table} (email)"))
 
 
 def promote_admin_from_env():
-    """Nadaje rolę admina użytkownikowi podanemu w zmiennej ADMIN_USERNAME (np. w Cloud Run).
-    Konto musi już istnieć - zakłada się je normalnie przez stronę rejestracji."""
+    """Nadaje admina kontu z ADMIN_USERNAME (ustawiane np. w Cloud Run).
+    Konto trzeba najpierw normalnie zarejestrować na stronie."""
     username = os.environ.get("ADMIN_USERNAME")
     if not username:
         return
@@ -1069,5 +1107,5 @@ with app.app_context():
 
 
 if __name__ == "__main__":
-    # tryb debug tylko lokalnie i tylko na wyraźne życzenie: FLASK_DEBUG=1 python app.py
+    # debug tylko lokalnie: FLASK_DEBUG=1 python app.py
     app.run(debug=os.environ.get("FLASK_DEBUG") == "1")

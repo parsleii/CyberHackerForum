@@ -17,6 +17,20 @@ python app.py
 
 Aplikacja działa pod adresem http://127.0.0.1:5000
 
+## Pre-commit, lint i testy
+
+```bash
+pip install -r requirements-dev.txt
+pre-commit install              # raz: hooki odpalają się przy każdym git commit
+pre-commit run --all-files      # ręcznie na całym repo
+pytest                          # testy jednostkowe (folder tests/)
+```
+
+Hooki poprawiają spacje na końcu linii i brak pustej linii na końcu pliku, sprawdzają składnię
+Pythona i YAML, lint `ruff check` (m.in. długość linii max 100) i formatowanie `ruff format`.
+Jeśli hook coś poprawi, commit się przerwie. Wtedy `git add` i commit jeszcze raz.
+To samo (lint + testy) sprawdza CI w GitHub Actions przed skanami bezpieczeństwa.
+
 ## Zmienne środowiskowe
 
 | Zmienna | Opis | Lokalnie |
@@ -28,4 +42,3 @@ Aplikacja działa pod adresem http://127.0.0.1:5000
 | `GCS_BUCKET` | bucket na załączniki | brak = folder `uploads/` |
 | `COOKIE_SECURE` | `1` = ciasteczko sesji tylko po HTTPS | brak |
 | `ADMIN_USERNAME` | konto, które dostaje rolę admina przy starcie | – |
-
