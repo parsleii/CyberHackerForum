@@ -1,0 +1,13 @@
+# Konfiguracja narzędzi jakości kodu (lint, formatowanie, testy)
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100 # maksymalna długość linii
+
+[tool.ruff.lint]
+# E, W: styl PEP 8; F: m.in. nieużywane importy; I: kolejność importów
+select = ["E", "F", "W", "I"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."] # żeby testy mogły zaimportować app.py

@@ -1,0 +1,20 @@
+# Hooki uruchamiane automatycznie przy "git commit".
+# Instalacja (raz): pip install -r requirements-dev.txt && pre-commit install
+# Ręcznie na wszystkich plikach: pre-commit run --all-files
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace # spacje na końcu linii
+      - id: end-of-file-fixer # pusta linia na końcu pliku
+      - id: check-ast # składnia Pythona
+      - id: check-yaml # składnia plików YAML (np. workflow)
+      - id: check-added-large-files # blokuje przypadkowe duże pliki
+      - id: check-merge-conflict # zapomniane znaczniki <<<<<<< po konflikcie
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.16.9
+    hooks:
+      - id: ruff-check # lint (w tym długość linii)
+        args: [--fix]
+      - id: ruff-format # formatowanie
