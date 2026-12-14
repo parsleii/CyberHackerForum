@@ -206,6 +206,7 @@ jobs:
           check 403 "path traversal" "$URL/login?next=..%2F..%2F..%2Fetc%2Fpasswd"
           check 403 "dostęp do pliku systemowego w formularzu" \
             --data-urlencode "username=x;cat /etc/passwd" --data "password=x" "$URL/login"
+          check 403 "niedozwolona metoda HTTP (PUT)" -X PUT "$URL/login"
           # informacyjnie (nie przerywa testu): wykrywanie skanerów po User-Agent
           code=$(curl -s -o /dev/null -w "%{http_code}" -A "sqlmap/1.8" "$URL/login")
           echo "INFO  $code  skaner podatności (User-Agent sqlmap)"
